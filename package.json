@@ -1,12 +1,13 @@
 {
-  "name": "encore-ts-starter",
+  "name": "tanyatrial",
   "private": true,
   "version": "0.0.1",
-  "description": "Encore Typescript Starter",
+  "description": "Dispatch assignment workflow playground",
   "license": "MPL-2.0",
   "type": "module",
   "scripts": {
-    "test": "vitest --passWithNoTests"
+    "test": "vitest --passWithNoTests",
+    "test:pg": "bash ./run-postgres-integration-test.sh"
   },
   "devDependencies": {
     "@types/node": "^20.5.7",

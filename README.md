@@ -1,162 +1,249 @@
-# REST API Starter
+# Tanyatrial
 
-This is a RESTful API Starter with a single Hello World API endpoint.
+Minimal Encore.ts + Postgres solution for the `assign order to delivery run` workflow, with concurrency safety, atomicity, and retry-safe idempotency.
 
-[![Deploy to Encore](https://github.com/encoredev/examples/raw/main/assets/deploytoenc.svg)](https://app.encore.cloud/create-app/clone/ts-hello-world)
+## Overview
 
-## Prerequisites 
+The key design choice is to keep the correctness-critical workflow in Postgres, not in application code.
 
-**Install Encore:**
-- **macOS:** `brew install encoredev/tap/encore`
-- **Linux:** `curl -L https://encore.dev/install.sh | bash`
-- **Windows:** `iwr https://encore.dev/install.ps1 | iex`
+- Encore provides the HTTP API surface.
+- Postgres owns the transaction, locking, sequencing, and idempotency state.
+- The API layer is intentionally thin and translates database outcomes into HTTP responses.
 
-## Create app
+This keeps the workflow easy to reason about under concurrency and avoids partial updates.
 
-Create a local app from this template:
+## Implemented Workflows
 
-```bash
-encore app create my-app-name --example=ts/hello-world
+### `POST /dispatch/orders/assign`
+
+Assigns an order to a delivery run by:
+
+- linking the order to the run
+- creating a stop
+- allocating the next sequence within the run
+- updating the order status to `assigned`
+
+Request:
+
+```json
+{
+  "orderId": "<uuid>",
+  "deliveryRunId": "<uuid>",
+  "idempotencyKey": "optional-key"
+}
 ```
 
-## Run app locally
+Response:
 
-Run this command from your application's root folder:
+```json
+{
+  "orderId": "<uuid>",
+  "deliveryRunId": "<uuid>",
+  "stopId": "<uuid>",
+  "sequence": 1,
+  "orderStatus": "assigned",
+  "idempotencyReplayed": false
+}
+```
+
+### `POST /dispatch/stops/complete`
+
+Completes a stop by:
+
+- marking the stop as `completed`
+- setting `completed_at`
+- updating the related order status to `completed`
+
+Request:
+
+```json
+{
+  "stopId": "<uuid>",
+  "idempotencyKey": "optional-key"
+}
+```
+
+## Project Structure
+
+- `dispatch/migrations/001_initial_schema.up.sql`
+  Contains the schema, invariants, and transactional Postgres functions.
+- `dispatch/assign-order.ts`
+  Encore endpoint for order assignment.
+- `dispatch/complete-stop.ts`
+  Encore endpoint for stop completion.
+- `dispatch/debug.ts`
+  Small debug endpoints for creating sample data and inspecting a run.
+- `dispatch/*.test.ts`
+  Focused workflow tests.
+
+## Technical Explanation
+
+### Atomicity
+
+The assignment workflow runs inside `assign_order_to_delivery_run(...)`.
+The completion workflow runs inside `complete_stop(...)`.
+
+Each function performs all state changes inside a single database transaction. If any step fails, Postgres rolls the whole transaction back, so there is no partial state.
+
+For assignment, that means these actions succeed or fail together:
+
+- create stop
+- assign sequence
+- link order to delivery run
+- update order status
+- persist idempotency result
+
+For completion, that means these actions succeed or fail together:
+
+- update stop status
+- set completion timestamp
+- update order status
+- persist idempotency result
+
+### Concurrency Handling
+
+For assignment, the database function uses row-level locking:
+
+- it locks the target `delivery_runs` row with `FOR UPDATE`
+- it locks the target `orders` row with `FOR UPDATE`
+
+That prevents:
+
+- double assignment of the same order
+- duplicate sequence allocation within the same run
+
+Database constraints provide a second layer of protection:
+
+- `stops.order_id` is unique
+- `(delivery_run_id, sequence)` is unique
+
+### Sequence Consistency
+
+Sequence allocation is done inside the same transaction after the delivery run row is locked.
+
+The function calculates:
+
+```sql
+MAX(sequence) + 1
+```
+
+Because assignments into the same delivery run are serialized by the row lock, concurrent requests cannot read the same next sequence for that run.
+
+### Idempotency
+
+Both workflows support optional idempotency keys.
+
+- `assignment_requests` stores assignment request state
+- `completion_requests` stores completion request state
+
+If the same key is retried with the same payload:
+
+- the original result is returned
+- no duplicate stop or duplicate completion is created
+
+If the same key is reused with a different payload, the request fails.
+
+## Assumptions
+
+- Orders start in `pending`.
+- Assigning an order moves it to `assigned`.
+- Completing a stop moves the related order to `completed`.
+- An order can only be assigned once.
+- An order can only have one stop.
+- Stop sequence is append-only within a delivery run.
+- Reordering, route optimization, and unassignment are out of scope.
+
+## Failure Scenarios
+
+- missing order, run, or stop: `404`
+- assigning an already assigned order: `409`
+- reusing an idempotency key for a different payload: `400`
+- unexpected database failure: `500`
+
+In all cases, the database remains consistent because the workflow is transaction-bound.
+
+## Manual Testing
+
+Run locally:
 
 ```bash
 encore run
 ```
-### Using the API
 
-To see that your app is running, you can ping the API.
-
-```bash
-curl http://localhost:4000/hello/World
-```
-
-### Local Development Dashboard
-
-While `encore run` is running, open [http://localhost:9400/](http://localhost:9400/) to access Encore's [local developer dashboard](https://encore.dev/docs/observability/dev-dash).
-
-Here you can see traces for all requests that you made, see your architecture diagram (just a single service for this simple example), and view API documentation in the Service Catalog.
-
-## Development
-
-### Add a new service
-
-To create a new microservice, add a file named encore.service.ts in a new directory.
-The file should export a service definition by calling `new Service`, imported from `encore.dev/service`.
-
-```ts
-import { Service } from "encore.dev/service";
-
-export default new Service("my-service");
-```
-
-Encore will now consider this directory and all its subdirectories as part of the service.
-
-Learn more in the docs: https://encore.dev/docs/ts/primitives/services
-
-### Add a new endpoint
-
-Create a new `.ts` file in your new service directory and write a regular async function within it. Then to turn it into an API endpoint, use the `api` function from the `encore.dev/api` module. This function designates it as an API endpoint.
-
-Learn more in the docs: https://encore.dev/docs/ts/primitives/defining-apis
-
-### Service-to-service API calls
-
-Calling API endpoints between services looks like regular function calls with Encore.ts.
-The only thing you need to do is import the service you want to call from `~encore/clients` and then call its API endpoints like functions.
-
-In the example below, we import the service `hello` and call the `ping` endpoint using a function call to `hello.ping`:
-
-```ts
-import { hello } from "~encore/clients"; // import 'hello' service
-
-export const myOtherAPI = api({}, async (): Promise<void> => {
-  const resp = await hello.ping({ name: "World" });
-  console.log(resp.message); // "Hello World!"
-});
-```
-
-Learn more in the docs: https://encore.dev/docs/ts/primitives/api-calls
-
-### Add a database
-
-To create a database, import `encore.dev/storage/sqldb` and call `new SQLDatabase`, assigning the result to a top-level variable. For example:
-
-```ts
-import { SQLDatabase } from "encore.dev/storage/sqldb";
-
-// Create the todo database and assign it to the "db" variable
-const db = new SQLDatabase("todo", {
-  migrations: "./migrations",
-});
-```
-
-Then create a directory `migrations` inside the service directory and add a migration file `0001_create_table.up.sql` to define the database schema. For example:
-
-```sql
-CREATE TABLE todo_item (
-  id BIGSERIAL PRIMARY KEY,
-  title TEXT NOT NULL,
-  done BOOLEAN NOT NULL DEFAULT false
-  -- etc...
-);
-```
-
-Once you've added a migration, restart your app with `encore run` to start up the database and apply the migration. Keep in mind that you need to have [Docker](https://docker.com) installed and running to start the database.
-
-Learn more in the docs: https://encore.dev/docs/ts/primitives/databases
-
-### Learn more
-
-There are many more features to explore in Encore.ts, for example:
-
-- [Request Validation](https://encore.dev/docs/ts/primitives/validation)
-- [Streaming APIs](https://encore.dev/docs/ts/primitives/streaming-apis)
-- [Cron jobs](https://encore.dev/docs/ts/primitives/cron-jobs)
-- [Pub/Sub](https://encore.dev/docs/ts/primitives/pubsub)
-- [Object Storage](https://encore.dev/docs/ts/primitives/object-storage)
-- [Secrets](https://encore.dev/docs/ts/primitives/secrets)
-- [Authentication handlers](https://encore.dev/docs/ts/develop/auth)
-- [Middleware](https://encore.dev/docs/ts/develop/middleware)
-
-## Deployment
-
-### Self-hosting
-
-See the [self-hosting instructions](https://encore.dev/docs/self-host/docker-build) for how to use `encore build docker` to create a Docker image and configure it.
-
-### Encore Cloud Platform
-
-Deploy your application to a free staging environment in Encore's development cloud using `git push encore`:
+Type-check:
 
 ```bash
-git add -A .
-git commit -m 'Commit message'
-git push encore
+npx tsc --noEmit
 ```
 
-You can also open your app in the [Cloud Dashboard](https://app.encore.dev) to integrate with GitHub, or connect your AWS/GCP account, enabling Encore to automatically handle cloud deployments for you.
-
-## Link to GitHub
-
-Follow these steps to link your app to GitHub:
-
-1. Create a GitHub repo, commit and push the app.
-2. Open your app in the [Cloud Dashboard](https://app.encore.dev).
-3. Go to **Settings ➔ GitHub** and click on **Link app to GitHub** to link your app to GitHub and select the repo you just created.
-4. To configure Encore to automatically trigger deploys when you push to a specific branch name, go to the **Overview** page for your intended environment. Click on **Settings** and then in the section **Branch Push** configure the **Branch name** and hit **Save**.
-5. Commit and push a change to GitHub to trigger a deploy.
-
-[Learn more in the docs](https://encore.dev/docs/how-to/github)
-
-
-## Testing
-
-To run tests, configure the `test` command in your `package.json` to the test runner of your choice, and then use the command `encore test` from the CLI. The `encore test` command sets up all the necessary infrastructure in test mode before handing over to the test runner. [Learn more](https://encore.dev/docs/ts/develop/testing)
+Run tests:
 
 ```bash
 encore test
 ```
+
+Run the plain PostgreSQL 17 integration test:
+
+```bash
+npm run test:pg
+```
+
+Create an order:
+
+```bash
+curl -X POST http://localhost:4000/dispatch/debug/orders
+```
+
+Create a delivery run:
+
+```bash
+curl -X POST http://localhost:4000/dispatch/debug/delivery-runs
+```
+
+Assign the order:
+
+```bash
+curl -X POST http://localhost:4000/dispatch/orders/assign \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "orderId": "<order-id>",
+    "deliveryRunId": "<delivery-run-id>",
+    "idempotencyKey": "assign-1"
+  }'
+```
+
+Inspect the run:
+
+```bash
+curl http://localhost:4000/dispatch/debug/delivery-runs/<delivery-run-id>
+```
+
+Complete the stop:
+
+```bash
+curl -X POST http://localhost:4000/dispatch/stops/complete \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "stopId": "<stop-id>",
+    "idempotencyKey": "complete-1"
+  }'
+```
+
+## Tradeoffs
+
+The main tradeoff is that assignments into the same delivery run are serialized by locking the run row.
+
+That reduces per-run write concurrency, but it makes correctness straightforward and robust for this workflow. For this exercise, that is the preferred tradeoff.
+
+## Supabase Note
+
+Supabase is not required for the correctness of this implementation.
+
+The SQL functions and constraints are standard PostgreSQL and run unchanged on plain Postgres 17, which is what `docker-compose.yml` uses for the integration test.
+
+If this were deployed on Supabase, the natural options would be:
+
+- call the Postgres function through Supabase RPC from a trusted backend or Edge Function
+- call it directly from the client only if the authorization model and RLS policies are intentionally designed for that
+
+For a production workflow like order assignment, I would usually prefer a server-side entry point over direct client RPC, even on Supabase.
